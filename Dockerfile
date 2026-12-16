@@ -24,5 +24,5 @@ RUN bunx prisma generate
 # Expose port (Railway will override this automatically with process.env.PORT, but standard declaration is good)
 EXPOSE 4000
 
-# Execute migrations, seed the database, and start the production Bun server
-CMD ["sh", "-c", "bunx prisma migrate deploy && bun run seed && bun run start"]
+# Execute migrations and start the production Bun server
+CMD ["bun", "run", "start"]

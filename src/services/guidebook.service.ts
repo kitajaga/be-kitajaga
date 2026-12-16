@@ -65,7 +65,45 @@ async function generateWithLLM(patient: Patient): Promise<GuidebookContent> {
     Kontak Darurat: ${patient.emergencyContactName} (${patient.emergencyContactPhone})
   `;
 
-  const model = env.LLM_MODEL || 'gpt-4o-mini';
+  const systemPrompt = `Anda adalah asisten medis profesional. Buat panduan perawatan (guidebook) pasien dalam bahasa Indonesia. Response HARUS berupa JSON object dengan keys:
+            - "quickSummary": ringkasan singkat kondisi pasien, kebutuhan medisnya, dan kontak darurat.
+            - "do": array string berisi setidaknya 4 instruksi perawatan konkret yang wajib dilakukan caregiver.
+            - "dont": array string berisi setidaknya 3 pantangan/hal dilarang demi keselamatan pasien.
+            - "warningSigns": array string berisi setidaknya 3 tanda-tanda bahaya darurat yang membutuhkan tindakan segera.`;
+
+  const model = env.LLM_MODEL || 'gemini-3.5-flash-lite';
+
+  if (model.startsWith('gemini')) {
+    const response = await axios.post(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+      {
+        systemInstruction: {
+          parts: [{ text: systemPrompt }],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: `Berikut data medis pasien:\n${patientDataText}` }],
+          },
+        ],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          temperature: 0.3,
+        },
+      },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': env.LLM_API_KEY,
+        },
+        timeout: 20000,
+      }
+    );
+
+    const rawText: string = response.data.candidates[0].content.parts[0].text;
+    const jsonText = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+    return JSON.parse(jsonText) as GuidebookContent;
+  }
 
   const response = await axios.post(
     'https://api.openai.com/v1/chat/completions',
@@ -75,11 +113,7 @@ async function generateWithLLM(patient: Patient): Promise<GuidebookContent> {
       messages: [
         {
           role: 'system',
-          content: `Anda adalah asisten medis profesional. Buat panduan perawatan (guidebook) pasien dalam bahasa Indonesia. Response HARUS berupa JSON object dengan keys:
-            - "quickSummary": ringkasan singkat kondisi pasien, kebutuhan medisnya, dan kontak darurat.
-            - "do": array string berisi setidaknya 4 instruksi perawatan konkret yang wajib dilakukan caregiver.
-            - "dont": array string berisi setidaknya 3 pantangan/hal dilarang demi keselamatan pasien.
-            - "warningSigns": array string berisi setidaknya 3 tanda-tanda bahaya darurat yang membutuhkan tindakan segera.`
+          content: systemPrompt
         },
         {
           role: 'user',
@@ -119,7 +153,7 @@ export async function generateGuidebook(bookingId: string): Promise<Guidebook> {
 
     if (hasRealKey) {
       try {
-        logger.info(`Generating guidebook with OpenAI GPT (${env.LLM_MODEL})...`);
+        logger.info(`Generating guidebook with LLM (${env.LLM_MODEL})...`);
         content = await generateWithLLM(booking.patient);
         logger.info('Guidebook generated successfully with LLM');
       } catch (err: any) {

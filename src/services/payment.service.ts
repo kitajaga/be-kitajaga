@@ -8,6 +8,27 @@ export interface SnapResponse {
   redirect_url: string;
 }
 
+export interface MidtransTransactionStatus {
+  order_id: string;
+  status_code: string;
+  gross_amount: string;
+  transaction_status: string;
+  fraud_status?: string;
+  transaction_id?: string;
+}
+
+function getSnapApiBaseUrl(): string {
+  return env.MIDTRANS_IS_PRODUCTION
+    ? 'https://app.midtrans.com/snap/v1/transactions'
+    : 'https://app.sandbox.midtrans.com/snap/v1/transactions';
+}
+
+function getCoreApiBaseUrl(): string {
+  return env.MIDTRANS_IS_PRODUCTION
+    ? 'https://api.midtrans.com/v2'
+    : 'https://api.sandbox.midtrans.com/v2';
+}
+
 export async function requestSnapToken(
   bookingId: string,
   amount: number
@@ -15,10 +36,10 @@ export async function requestSnapToken(
   try {
     const serverKey = env.MIDTRANS_SERVER_KEY.trim();
     const authHeader = Buffer.from(`${serverKey}:`).toString('base64');
-    
-    // Call Midtrans Snap Sandbox API
+    const finishUrl = `${env.FRONTEND_URL.replace(/\/$/, '')}/bookings/${bookingId}`;
+
     const response = await axios.post<SnapResponse>(
-      'https://app.sandbox.midtrans.com/snap/v1/transactions',
+      getSnapApiBaseUrl(),
       {
         transaction_details: {
           order_id: bookingId,
@@ -26,6 +47,9 @@ export async function requestSnapToken(
         },
         credit_card: {
           secure: true,
+        },
+        callbacks: {
+          finish: finishUrl,
         },
       },
       {
@@ -53,6 +77,36 @@ export async function requestSnapToken(
   }
 }
 
+export async function fetchMidtransTransactionStatus(
+  bookingId: string
+): Promise<MidtransTransactionStatus | null> {
+  const serverKey = env.MIDTRANS_SERVER_KEY.trim();
+  if (!serverKey) return null;
+
+  try {
+    const authHeader = Buffer.from(`${serverKey}:`).toString('base64');
+    const response = await axios.get<MidtransTransactionStatus>(
+      `${getCoreApiBaseUrl()}/${encodeURIComponent(bookingId)}/status`,
+      {
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Basic ${authHeader}`,
+        },
+        timeout: 10000,
+      }
+    );
+
+    if (!response.data || !response.data.transaction_status) {
+      return null;
+    }
+
+    return response.data;
+  } catch (err: any) {
+    logger.warn(`fetchMidtransTransactionStatus(${bookingId}) failed:`, err?.response?.data || err.message);
+    return null;
+  }
+}
+
 export function verifySignature(body: {
   order_id: string;
   status_code: string;
@@ -62,14 +116,16 @@ export function verifySignature(body: {
   if (!body.order_id || !body.status_code || !body.gross_amount || !body.signature_key) {
     return false;
   }
-  
-  const serverKey = env.MIDTRANS_SERVER_KEY.trim();
-  const payload = body.order_id + body.status_code + body.gross_amount + serverKey;
-  const hash = crypto.createHash('sha512').update(payload).digest('hex');
-  
-  logger.info(`verifySignature - Payload: "${payload}"`);
-  logger.info(`verifySignature - Generated Hash: "${hash}"`);
-  logger.info(`verifySignature - Received Hash:  "${body.signature_key}"`);
-  
-  return hash === body.signature_key;
+
+  const candidateKeys = [env.MIDTRANS_SIGNATURE_KEY.trim(), env.MIDTRANS_SERVER_KEY.trim()].filter(Boolean);
+  const basePayload = body.order_id + body.status_code + body.gross_amount;
+
+  for (const key of candidateKeys) {
+    const hash = crypto.createHash('sha512').update(basePayload + key).digest('hex');
+    if (hash === body.signature_key) {
+      return true;
+    }
+  }
+
+  return false;
 }

@@ -12,11 +12,13 @@ const envSchema = z.object({
 
   MIDTRANS_SERVER_KEY: z.string().default(''),
   MIDTRANS_CLIENT_KEY: z.string().default(''),
+  MIDTRANS_SIGNATURE_KEY: z.string().default(''),
   MIDTRANS_IS_PRODUCTION: z
     .string()
     .transform((val) => val === 'true')
     .default('false'),
   MIDTRANS_WEBHOOK_URL: z.string().default(''),
+  FRONTEND_URL: z.string().default('https://www.kitajaga.app'),
 
   LLM_API_KEY: z.string().default(''),
   LLM_MODEL: z.string().default('claude-sonnet-4-6'),

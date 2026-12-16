@@ -97,17 +97,118 @@ export async function charge(req: Request, res: Response, next: NextFunction): P
   }
 }
 
+async function applyMidtransTransactionStatus(
+  bookingId: string,
+  transactionStatus: string,
+  fraudStatus?: string,
+  transactionId?: string
+): Promise<void> {
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    include: { payment: true },
+  });
+
+  if (!booking) return;
+
+  const isSuccess =
+    transactionStatus === 'settlement' ||
+    (transactionStatus === 'capture' && fraudStatus === 'accept');
+
+  const isFailure = ['deny', 'cancel', 'expire', 'failure'].includes(transactionStatus);
+
+  if (isSuccess) {
+    if (
+      booking.payment &&
+      (booking.payment.status === PaymentStatus.held || booking.payment.status === PaymentStatus.released)
+    ) {
+      return;
+    }
+
+    await prisma.payment.upsert({
+      where: { bookingId },
+      update: {
+        status: PaymentStatus.held,
+        midtransTransactionId: transactionId,
+        paidAt: new Date(),
+      },
+      create: {
+        bookingId,
+        amount: FLAT_RATE_AMOUNT,
+        status: PaymentStatus.held,
+        midtransTransactionId: transactionId,
+        paidAt: new Date(),
+      },
+    });
+
+    if (booking.status === 'matched') {
+      await transitionBooking(bookingId, 'paid');
+
+      const finalStatus = booking.bookingType === BookingType.immediate ? 'in_progress' : 'scheduled';
+      if (booking.bookingType === BookingType.immediate) {
+        await transitionBooking(bookingId, 'in_progress');
+        logger.info(`Immediate booking ${bookingId} transitioned to IN_PROGRESS`);
+      } else {
+        await transitionBooking(bookingId, 'scheduled');
+        logger.info(`Scheduled booking ${bookingId} transitioned to SCHEDULED`);
+      }
+
+      emitBookingStatusUpdate(bookingId, {
+        bookingId,
+        status: finalStatus,
+        paymentStatus: PaymentStatus.held,
+        paidAt: new Date().toISOString(),
+      });
+    }
+  } else if (isFailure) {
+    if (booking.payment && booking.payment.status !== PaymentStatus.failed) {
+      await prisma.payment.update({
+        where: { bookingId },
+        data: {
+          status: PaymentStatus.failed,
+          midtransTransactionId: transactionId,
+        },
+      });
+    }
+
+    if (booking.status === 'matched') {
+      await transitionBooking(bookingId, 'payment_failed');
+      logger.info(`Booking ${bookingId} transitioned to PAYMENT_FAILED`);
+
+      emitBookingStatusUpdate(bookingId, {
+        bookingId,
+        status: 'payment_failed',
+        paymentStatus: PaymentStatus.failed,
+      });
+    }
+  }
+}
+
 export async function handleWebhook(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const { order_id, transaction_status, fraud_status, transaction_id } = req.body;
 
     logger.info(`Midtrans Webhook received: Booking ${order_id}, Status: ${transaction_status}`);
 
-    // Verify webhook signature
+    let verifiedTxStatus = transaction_status;
+    let verifiedFraudStatus = fraud_status;
+    let verifiedTxId = transaction_id;
+
+    // Verify local SHA-512 signature; if mismatched (e.g. separate Midtrans Signature Secret Key),
+    // verify authoritatively over HTTPS against Midtrans Core API /v2/{order_id}/status
     if (!paymentService.verifySignature(req.body as any)) {
-      logger.warn(`Signature verification failed for webhook of booking ${order_id}`);
-      error(res, 'Tanda tangan transaksi tidak valid', 'INVALID_SIGNATURE', 403);
-      return;
+      const authoritative = order_id
+        ? await paymentService.fetchMidtransTransactionStatus(order_id)
+        : null;
+
+      if (!authoritative) {
+        logger.warn(`Signature verification failed for webhook of booking ${order_id}`);
+        error(res, 'Tanda tangan transaksi tidak valid', 'INVALID_SIGNATURE', 403);
+        return;
+      }
+
+      verifiedTxStatus = authoritative.transaction_status;
+      verifiedFraudStatus = authoritative.fraud_status;
+      verifiedTxId = authoritative.transaction_id;
     }
 
     const booking = await prisma.booking.findUnique({
@@ -119,64 +220,7 @@ export async function handleWebhook(req: Request, res: Response, next: NextFunct
       return;
     }
 
-    const isSuccess =
-      transaction_status === 'settlement' ||
-      (transaction_status === 'capture' && fraud_status === 'accept');
-
-    const isFailure = ['deny', 'cancel', 'expire', 'failure'].includes(transaction_status);
-
-    if (isSuccess) {
-      // Mark payment status as held (escrow held)
-      await prisma.payment.update({
-        where: { bookingId: order_id },
-        data: {
-          status: PaymentStatus.held,
-          midtransTransactionId: transaction_id,
-          paidAt: new Date(),
-        },
-      });
-
-      // Transition booking status to 'paid'
-      await transitionBooking(order_id, 'paid');
-
-      // Immediate booking goes straight to 'in_progress'
-      // Scheduled booking goes to 'scheduled' state
-      const finalStatus = booking.bookingType === BookingType.immediate ? 'in_progress' : 'scheduled';
-      if (booking.bookingType === BookingType.immediate) {
-        await transitionBooking(order_id, 'in_progress');
-        logger.info(`Immediate booking ${order_id} transitioned to IN_PROGRESS`);
-      } else {
-        await transitionBooking(order_id, 'scheduled');
-        logger.info(`Scheduled booking ${order_id} transitioned to SCHEDULED`);
-      }
-
-      // Emit real-time status update via Socket.IO
-      emitBookingStatusUpdate(order_id, {
-        bookingId: order_id,
-        status: finalStatus,
-        paymentStatus: PaymentStatus.held,
-        paidAt: new Date().toISOString(),
-      });
-    } else if (isFailure) {
-      // Mark payment status as failed
-      await prisma.payment.update({
-        where: { bookingId: order_id },
-        data: {
-          status: PaymentStatus.failed,
-          midtransTransactionId: transaction_id,
-        },
-      });
-
-      // Transition booking status to 'payment_failed'
-      await transitionBooking(order_id, 'payment_failed');
-      logger.info(`Booking ${order_id} transitioned to PAYMENT_FAILED`);
-
-      emitBookingStatusUpdate(order_id, {
-        bookingId: order_id,
-        status: 'payment_failed',
-        paymentStatus: PaymentStatus.failed,
-      });
-    }
+    await applyMidtransTransactionStatus(order_id, verifiedTxStatus, verifiedFraudStatus, verifiedTxId);
 
     success(res, { message: 'OK' });
   } catch (err) {
@@ -213,13 +257,29 @@ export async function getStatus(req: Request, res: Response, next: NextFunction)
       }
     }
 
-    const payment = await prisma.payment.findUnique({
+    let payment = await prisma.payment.findUnique({
       where: { bookingId: bookingId as string },
     });
 
     if (!payment) {
       error(res, 'Data pembayaran tidak ditemukan', 'NOT_FOUND', 404);
       return;
+    }
+
+    if (payment.status === PaymentStatus.pending) {
+      const midtransStatus = await paymentService.fetchMidtransTransactionStatus(bookingId as string);
+      if (midtransStatus) {
+        await applyMidtransTransactionStatus(
+          bookingId as string,
+          midtransStatus.transaction_status,
+          midtransStatus.fraud_status,
+          midtransStatus.transaction_id
+        );
+        payment =
+          (await prisma.payment.findUnique({
+            where: { bookingId: bookingId as string },
+          })) || payment;
+      }
     }
 
     success(res, {
